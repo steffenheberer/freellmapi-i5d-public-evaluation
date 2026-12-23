@@ -59,7 +59,14 @@ if ($process.ExitCode -ne 0) {
   throw "FREE Codex failed with exit code $($process.ExitCode): $boundedError"
 }
 $resultJson = Get-Content -LiteralPath $lastMessage -Raw -Encoding UTF8
-if (-not ($resultJson | Test-Json -SchemaFile $ResultSchema -ErrorAction Stop)) {
+try {
+  $schemaValid = $resultJson | Test-Json -SchemaFile $ResultSchema -ErrorAction Stop
+} catch {
+  $preview = $resultJson.Trim()
+  if ($preview.Length -gt 1200) { $preview = $preview.Substring(0,1200) }
+  throw "FREE result violates the local result schema. Bounded synthetic preview: $preview"
+}
+if (-not $schemaValid) {
   throw 'FREE result violates the local result schema'
 }
 $result = $resultJson | ConvertFrom-Json
