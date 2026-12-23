@@ -1,0 +1,122 @@
+[CmdletBinding()]
+param(
+  [Parameter(Mandatory)][string]$Worktree,
+  [Parameter(Mandatory)][string]$CodexHome,
+  [Parameter(Mandatory)][string]$ResultSchema,
+  [Parameter(Mandatory)][string]$EvidencePath,
+  [Parameter(Mandatory)][string]$HandoffPath
+)
+$ErrorActionPreference = 'Stop'
+$ResultSchema = (Resolve-Path -LiteralPath $ResultSchema).Path
+$contractPath = Join-Path $Worktree 'transition-task-contract.json'
+$promptPath = Join-Path $Worktree 'transition-prompt.md'
+$contract = Get-Content -LiteralPath $contractPath -Raw -Encoding UTF8 | ConvertFrom-Json
+$head = (git -C $Worktree rev-parse HEAD).Trim()
+$prompt = Get-Content -LiteralPath $promptPath -Raw -Encoding UTF8
+$fullPrompt = @"
+You are the leading Codex agent for TASK_ID $($contract.task_id).
+This is a public synthetic model-transition proof. Do not modify files.
+$prompt
+Return only the structured result required by $ResultSchema.
+checkpoint_commit must equal $head.
+"@
+$lastMessage = Join-Path $env:RUNNER_TEMP 'free-transition-result.json'
+$codexSource = (Get-Command codex -ErrorAction Stop).Source
+$codex = $codexSource
+$prefix = @()
+if ([IO.Path]::GetExtension($codexSource) -ieq '.ps1') {
+  $codex = (Get-Command pwsh -ErrorAction Stop).Source
+  $prefix = @('-NoProfile','-File',$codexSource)
+}
+$arguments = $prefix + @(
+  'exec','--no-subagents','--strict-config','--json','-s','workspace-write',
+  '-C',$Worktree,'--output-schema',$ResultSchema,'-o',$lastMessage,
+  '-m','auto:i5d_quality','-'
+)
+$info = [Diagnostics.ProcessStartInfo]::new()
+$info.FileName = $codex
+$info.WorkingDirectory = $Worktree
+$info.UseShellExecute = $false
+$info.RedirectStandardInput = $true
+$info.RedirectStandardOutput = $true
+$info.RedirectStandardError = $true
+$info.Environment['CODEX_HOME'] = [IO.Path]::GetFullPath($CodexHome)
+foreach ($argument in $arguments) { [void]$info.ArgumentList.Add($argument) }
+$process = [Diagnostics.Process]::new()
+$process.StartInfo = $info
+if (-not $process.Start()) { throw 'Codex did not start' }
+$stdoutTask = $process.StandardOutput.ReadToEndAsync()
+$stderrTask = $process.StandardError.ReadToEndAsync()
+$process.StandardInput.Write($fullPrompt)
+$process.StandardInput.Close()
+$process.WaitForExit()
+$events = $stdoutTask.GetAwaiter().GetResult()
+$null = $stderrTask.GetAwaiter().GetResult()
+if ($process.ExitCode -ne 0) { throw "FREE Codex failed with exit code $($process.ExitCode)" }
+$result = Get-Content -LiteralPath $lastMessage -Raw -Encoding UTF8 | ConvertFrom-Json
+if ($result.task_id -ne $contract.task_id -or $result.disposition -ne 'OPENAI_REQUIRED') {
+  throw 'FREE Codex did not choose the required provider transition'
+}
+if ($result.checkpoint_commit -ne $head) { throw 'FREE result checkpoint mismatch' }
+$changed = @(git -C $Worktree status --porcelain=v1)
+if ($changed.Count -gt 0) { throw 'FREE transition requires a clean worktree' }
+$threadId = $null
+$inputTokens = 0L
+$cachedInputTokens = 0L
+$outputTokens = 0L
+foreach ($line in ($events -split '\r?\n')) {
+  if (-not $line) { continue }
+  try { $event = $line | ConvertFrom-Json -ErrorAction Stop } catch { continue }
+  if ($event.type -eq 'thread.started') { $threadId = [string]$event.thread_id }
+  if ($event.type -eq 'turn.completed' -and $event.usage) {
+    $inputTokens += [int64]($event.usage.input_tokens ?? 0)
+    $cachedInputTokens += [int64]($event.usage.cached_input_tokens ?? 0)
+    $outputTokens += [int64]($event.usage.output_tokens ?? 0)
+  }
+}
+$contractHash = (Get-FileHash -LiteralPath $contractPath -Algorithm SHA256).Hash.ToLowerInvariant()
+$handoff = [ordered]@{
+  handoff_version = 1
+  task_id = [string]$contract.task_id
+  contract_sha256 = $contractHash
+  repository = [string]$contract.repository
+  branch = 'task/model-transition-proof'
+  checkpoint_commit = $head
+  source_provider = 'freellmapi'
+  source_model = 'nvidia/nemotron-3-ultra-550b-a55b:free'
+  source_thread_id = $threadId
+  decision = 'OPENAI_REQUIRED'
+  reason = [string]$result.reason
+  next_action = [string]$result.next_action
+  created_at = [DateTimeOffset]::UtcNow.ToString('o')
+}
+$evidence = [ordered]@{
+  evidence_version = 1
+  task_id = [string]$contract.task_id
+  contract_sha256 = $contractHash
+  stage = 'Free'
+  data_class = 'PUBLIC'
+  free_data_allowed = $true
+  free_runtime_allowed = $true
+  branch = 'task/model-transition-proof'
+  final_checkpoint_commit = $head
+  transition_count = 0
+  final_disposition = 'OPENAI_REQUIRED'
+  turns = @([ordered]@{
+    provider = 'freellmapi'
+    model = 'auto:i5d_quality'
+    thread_id = $threadId
+    input_tokens = $inputTokens
+    cached_input_tokens = $cachedInputTokens
+    output_tokens = $outputTokens
+    disposition = 'OPENAI_REQUIRED'
+    reason = [string]$result.reason
+  })
+  openai_model_turns = 0
+  free_model_turns = 1
+  created_at = [DateTimeOffset]::UtcNow.ToString('o')
+}
+$handoff | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $HandoffPath -Encoding UTF8
+$evidence | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $EvidencePath -Encoding UTF8
+Remove-Item -LiteralPath $lastMessage -Force
+$evidence | ConvertTo-Json -Depth 10

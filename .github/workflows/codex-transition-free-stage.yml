@@ -17,8 +17,9 @@ jobs:
       - name: Fetch public sources
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
           git clone --depth 1 https://github.com/steffenheberer/freellmapi-i5d-public-evaluation.git evaluation
-          git clone --branch infra/codex-self-model-switch-001 --single-branch https://github.com/steffenheberer/fitness-bot.git C:\i5d\transition-proof
           git clone --filter=blob:none https://github.com/tashfeenahmed/freellmapi.git freellmapi
           git -C freellmapi checkout --detach $env:FREELLMAPI_COMMIT
 
@@ -52,7 +53,7 @@ jobs:
             $prompt = 'C:\i5d\transition-proof\transition-prompt.md'
             $evidence = Join-Path $results 'free-evidence.json'
             $handoff = Join-Path $results 'handoff.json'
-            pwsh -NoProfile -File C:\i5d\transition-proof\scripts\codex\run-leading-agent.ps1 -TaskContractPath $contract -PromptFile $prompt -EvidencePath $evidence -HandoffPath $handoff -FreeCodexHome $codexHome -Stage Free -SkipFetch
+            pwsh -NoProfile -File evaluation/pilot/run-free-transition-stage.ps1 -Worktree C:\i5d\transition-proof -CodexHome $codexHome -ResultSchema evaluation/pilot/leading-codex-turn-result.schema.json -EvidencePath $evidence -HandoffPath $handoff
             $proof = Get-Content -LiteralPath $evidence -Raw | ConvertFrom-Json
             if ($proof.final_disposition -ne 'OPENAI_REQUIRED' -or $proof.free_model_turns -ne 1 -or $proof.openai_model_turns -ne 0) {
               throw 'FREE stage did not produce the required bounded handoff'

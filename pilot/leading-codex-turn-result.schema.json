@@ -1,0 +1,13 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["task_id", "disposition", "reason", "checkpoint_commit", "next_action"],
+  "properties": {
+    "task_id": { "type": "string", "minLength": 1 },
+    "disposition": { "enum": ["COMPLETE", "OPENAI_REQUIRED", "BLOCKED"] },
+    "reason": { "type": "string", "minLength": 1 },
+    "checkpoint_commit": { "type": ["string", "null"], "pattern": "^[0-9a-fA-F]{40}$" },
+    "next_action": { "type": "string", "minLength": 1 }
+  }
+}

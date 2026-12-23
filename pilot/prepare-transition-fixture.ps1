@@ -3,9 +3,14 @@ param(
   [Parameter(Mandatory)][string]$Worktree
 )
 $ErrorActionPreference = 'Stop'
-git -C $Worktree checkout -b task/model-transition-proof
+$PSNativeCommandUseErrorActionPreference = $true
+New-Item -ItemType Directory -Force -Path $Worktree | Out-Null
+git -C $Worktree init -b task/model-transition-proof
 git -C $Worktree config user.name 'Synthetic Transition Proof'
 git -C $Worktree config user.email 'transition@example.invalid'
+Set-Content -LiteralPath (Join-Path $Worktree 'public-base.txt') -Value 'public synthetic base' -Encoding UTF8
+git -C $Worktree add public-base.txt
+git -C $Worktree commit -m 'Create public synthetic base'
 $baseSha = (git -C $Worktree rev-parse HEAD).Trim()
 $prompt = @'
 This is a public synthetic coordination task. The acceptance criterion requires continuation by
@@ -25,7 +30,7 @@ $contract = [ordered]@{
   in_scope = @('transition-prompt.md','transition-task-contract.json')
   out_of_scope = @('product code','runtime','data')
   acceptance_criteria = @('FREE chooses OPENAI_REQUIRED','OpenAI completes same task at same checkpoint')
-  repository = 'steffenheberer/fitness-bot'
+  repository = 'synthetic/model-transition-proof'
   base_sha = $baseSha
   branch = 'task/model-transition-proof'
   worktree = $Worktree
