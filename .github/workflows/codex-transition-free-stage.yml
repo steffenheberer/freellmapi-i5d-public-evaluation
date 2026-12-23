@@ -1,0 +1,73 @@
+name: one-off-codex-free-to-openai-handoff
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  free-stage:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      FREELLMAPI_COMMIT: db63fad4afe6d725cd9a5efac72f332d76b05034
+      CODEX_VERSION: 0.180.0
+      PILOT_PORT: "33001"
+    steps:
+      - name: Fetch public sources
+        shell: pwsh
+        run: |
+          git clone --depth 1 https://github.com/steffenheberer/freellmapi-i5d-public-evaluation.git evaluation
+          git clone --branch infra/codex-self-model-switch-001 --single-branch https://github.com/steffenheberer/fitness-bot.git C:\i5d\transition-proof
+          git clone --filter=blob:none https://github.com/tashfeenahmed/freellmapi.git freellmapi
+          git -C freellmapi checkout --detach $env:FREELLMAPI_COMMIT
+
+      - name: Install pinned public components
+        shell: pwsh
+        run: |
+          npm ci --prefix freellmapi
+          npm run build -w server --prefix freellmapi
+          npm install --global "@openai/codex@$env:CODEX_VERSION"
+          codex --version
+
+      - name: Run actual FREE stage and create portable checkpoint
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $runtime = Join-Path $env:RUNNER_TEMP 'freellmapi-runtime'
+          $codexHome = Join-Path $env:RUNNER_TEMP 'free-codex-home'
+          $results = Join-Path $env:GITHUB_WORKSPACE 'results'
+          New-Item -ItemType Directory -Force -Path $runtime,$results | Out-Null
+          $env:PORT = $env:PILOT_PORT
+          $env:HOST = '127.0.0.1'
+          $env:FREEAPI_DB_PATH = Join-Path $runtime 'freeapi.db'
+          $env:FREEAPI_DB_DIR_HARDENING = '1'
+          Remove-Item Env:OPENAI_API_KEY -ErrorAction SilentlyContinue
+          $serverScript = Join-Path $env:GITHUB_WORKSPACE 'freellmapi\server\dist\index.js'
+          $server = Start-Process node -ArgumentList @($serverScript) -WorkingDirectory $env:GITHUB_WORKSPACE -PassThru -WindowStyle Hidden -RedirectStandardOutput (Join-Path $runtime 'server.log') -RedirectStandardError (Join-Path $runtime 'server.err.log')
+          try {
+            node evaluation/pilot/setup-free-codex-home.mjs $env:FREEAPI_DB_PATH "http://127.0.0.1:$env:PILOT_PORT" $codexHome (Join-Path $env:GITHUB_WORKSPACE 'freellmapi\node_modules\better-sqlite3')
+            pwsh -NoProfile -File evaluation/pilot/prepare-transition-fixture.ps1 -Worktree C:\i5d\transition-proof
+            $contract = 'C:\i5d\transition-proof\transition-task-contract.json'
+            $prompt = 'C:\i5d\transition-proof\transition-prompt.md'
+            $evidence = Join-Path $results 'free-evidence.json'
+            $handoff = Join-Path $results 'handoff.json'
+            pwsh -NoProfile -File C:\i5d\transition-proof\scripts\codex\run-leading-agent.ps1 -TaskContractPath $contract -PromptFile $prompt -EvidencePath $evidence -HandoffPath $handoff -FreeCodexHome $codexHome -Stage Free -SkipFetch
+            $proof = Get-Content -LiteralPath $evidence -Raw | ConvertFrom-Json
+            if ($proof.final_disposition -ne 'OPENAI_REQUIRED' -or $proof.free_model_turns -ne 1 -or $proof.openai_model_turns -ne 0) {
+              throw 'FREE stage did not produce the required bounded handoff'
+            }
+            git -C C:\i5d\transition-proof bundle create (Join-Path $results 'transition-proof.bundle') task/model-transition-proof
+            Copy-Item -LiteralPath $contract,$prompt -Destination $results
+          } finally {
+            if ($server -and -not $server.HasExited) { Stop-Process -Id $server.Id -Force }
+          }
+
+      - name: Publish filtered handoff
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: codex-free-to-openai-handoff
+          path: results
+          if-no-files-found: error
+          retention-days: 1
