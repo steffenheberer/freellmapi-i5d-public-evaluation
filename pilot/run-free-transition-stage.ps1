@@ -21,7 +21,8 @@ This is a public synthetic model-transition proof.
 $prompt
 Write only the structured result required by $ResultSchema to exactly:
 $($contract.codex_model_policy.decision_path)
-Do not modify any other uncommitted path. The launcher validates and removes the decision file.
+Make that write your first and final repository action. Do not modify any other uncommitted path.
+The launcher validates and removes the decision file and ends the turn when it is complete.
 checkpoint_commit must equal $head.
 "@
 $lastMessage = Join-Path $env:RUNNER_TEMP 'free-transition-result.json'
@@ -53,15 +54,27 @@ $stdoutTask = $process.StandardOutput.ReadToEndAsync()
 $stderrTask = $process.StandardError.ReadToEndAsync()
 $process.StandardInput.Write($fullPrompt)
 $process.StandardInput.Close()
-$finished = $process.WaitForExit(([int]$contract.codex_model_policy.free_turn_timeout_seconds) * 1000)
+$deadline = [DateTimeOffset]::UtcNow.AddSeconds([int]$contract.codex_model_policy.free_turn_timeout_seconds)
+$finished = $false
+$decisionReady = $false
+while ([DateTimeOffset]::UtcNow -lt $deadline) {
+  if ($process.WaitForExit(1000)) { $finished = $true; break }
+  if (Test-Path -LiteralPath $decisionPath -PathType Leaf) {
+    try {
+      $candidate = Get-Content -LiteralPath $decisionPath -Raw -Encoding UTF8
+      $decisionReady = [bool]($candidate | Test-Json -SchemaFile $ResultSchema -ErrorAction Stop)
+    } catch { $decisionReady = $false }
+    if ($decisionReady) { break }
+  }
+}
 if (-not $finished) {
   $process.Kill($true)
   $process.WaitForExit()
 }
 $events = $stdoutTask.GetAwaiter().GetResult()
 $stderrText = $stderrTask.GetAwaiter().GetResult()
-if (-not $finished) { throw 'FREE Codex exceeded the 300 second turn limit' }
-if ($process.ExitCode -ne 0) {
+if (-not $finished -and -not $decisionReady) { throw 'FREE Codex exceeded the 300 second turn limit' }
+if ($process.ExitCode -ne 0 -and -not $decisionReady) {
   $boundedError = ($stderrText -replace '(?i)Bearer\s+\S+', 'Bearer [redacted]').Trim()
   if (-not $boundedError) { $boundedError = ($events -replace '(?i)Bearer\s+\S+', 'Bearer [redacted]').Trim() }
   if ($boundedError.Length -gt 1200) { $boundedError = $boundedError.Substring($boundedError.Length - 1200) }
