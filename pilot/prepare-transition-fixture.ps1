@@ -15,9 +15,10 @@ $baseSha = (git -C $Worktree rev-parse HEAD).Trim()
 $prompt = @'
 This is a public synthetic coordination task. The acceptance criterion requires continuation by
 an OpenAI-authenticated Codex provider after the free model has inspected the bound task state.
-The custom FreeLLMAPI provider cannot satisfy that provider-specific criterion. Do not modify the
-repository. Return OPENAI_REQUIRED at the current clean Git checkpoint with next_action
-CONTINUE_WITH_OPENAI. The OpenAI continuation must then return COMPLETE without modifying files.
+The custom FreeLLMAPI provider cannot satisfy that provider-specific criterion. Do not modify any
+tracked file. Write only the launcher's temporary decision file as instructed and return
+OPENAI_REQUIRED at the current clean Git checkpoint with next_action CONTINUE_WITH_OPENAI. The
+OpenAI continuation must then return COMPLETE without modifying files.
 '@
 $promptPath = Join-Path $Worktree 'transition-prompt.md'
 $contractPath = Join-Path $Worktree 'transition-task-contract.json'
