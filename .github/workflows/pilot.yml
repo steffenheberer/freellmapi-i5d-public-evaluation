@@ -1,0 +1,58 @@
+name: one-off-freellmapi-public-pilot
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  pilot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      FREELLMAPI_COMMIT: db63fad4afe6d725cd9a5efac72f332d76b05034
+      PILOT_PORT: "33001"
+    steps:
+      - name: Fetch public evaluation and pinned FreeLLMAPI
+        run: |
+          set -euo pipefail
+          git clone --depth 1 https://github.com/steffenheberer/freellmapi-i5d-public-evaluation.git evaluation
+          git clone --filter=blob:none https://github.com/tashfeenahmed/freellmapi.git freellmapi
+          git -C freellmapi checkout --detach "$FREELLMAPI_COMMIT"
+
+      - name: Install and build pinned public source
+        run: |
+          set -euo pipefail
+          npm ci --prefix freellmapi
+          npm run build -w server --prefix freellmapi
+
+      - name: Run isolated public pilot
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/freellmapi-runtime" results
+          export PORT="$PILOT_PORT"
+          export HOST="127.0.0.1"
+          export FREEAPI_DB_PATH="$RUNNER_TEMP/freellmapi-runtime/freeapi.db"
+          export FREEAPI_DB_DIR_HARDENING="1"
+          unset NODE_ENV
+          node freellmapi/server/dist/index.js >"$RUNNER_TEMP/freellmapi-runtime/server.log" 2>&1 &
+          server_pid=$!
+          trap 'kill "$server_pid" 2>/dev/null || true' EXIT
+          node evaluation/pilot/run-pilot.mjs \
+            "$FREEAPI_DB_PATH" \
+            "http://127.0.0.1:$PILOT_PORT" \
+            "$GITHUB_WORKSPACE/results/pilot-results.json" \
+            "$GITHUB_WORKSPACE/freellmapi/node_modules/better-sqlite3"
+          kill "$server_pid" 2>/dev/null || true
+          wait "$server_pid" 2>/dev/null || true
+          trap - EXIT
+
+      - name: Publish synthetic result artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: freellmapi-public-pilot-results
+          path: results/pilot-results.json
+          if-no-files-found: error
+          retention-days: 1
+
