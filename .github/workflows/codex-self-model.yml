@@ -1,0 +1,106 @@
+name: one-off-codex-self-model-pilot
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  codex-self-model:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      FREELLMAPI_COMMIT: db63fad4afe6d725cd9a5efac72f332d76b05034
+      CODEX_VERSION: 0.180.0
+      PILOT_PORT: "33001"
+    steps:
+      - name: Fetch public evaluation and pinned FreeLLMAPI
+        run: |
+          set -euo pipefail
+          git clone --depth 1 https://github.com/steffenheberer/freellmapi-i5d-public-evaluation.git evaluation
+          git clone --filter=blob:none https://github.com/tashfeenahmed/freellmapi.git freellmapi
+          git -C freellmapi checkout --detach "$FREELLMAPI_COMMIT"
+
+      - name: Install pinned public components
+        run: |
+          set -euo pipefail
+          npm ci --prefix freellmapi
+          npm run build -w server --prefix freellmapi
+          npm install --global "@openai/codex@$CODEX_VERSION"
+          codex --version
+
+      - name: Run leading Codex agent on curated free model
+        run: |
+          set -euo pipefail
+          runtime="$RUNNER_TEMP/freellmapi-runtime"
+          workspace="$RUNNER_TEMP/synthetic-leading-agent"
+          export CODEX_HOME="$RUNNER_TEMP/codex-home"
+          mkdir -p "$runtime" "$GITHUB_WORKSPACE/results"
+          export PORT="$PILOT_PORT"
+          export HOST="127.0.0.1"
+          export FREEAPI_DB_PATH="$runtime/freeapi.db"
+          export FREEAPI_DB_DIR_HARDENING="1"
+          unset NODE_ENV OPENAI_API_KEY
+          node freellmapi/server/dist/index.js >"$runtime/server.log" 2>&1 &
+          server_pid=$!
+          trap 'kill "$server_pid" 2>/dev/null || true' EXIT
+
+          node evaluation/pilot/setup-codex-self-test.mjs \
+            "$FREEAPI_DB_PATH" \
+            "http://127.0.0.1:$PILOT_PORT" \
+            "$CODEX_HOME" \
+            "$workspace" \
+            "$GITHUB_WORKSPACE/freellmapi/node_modules/better-sqlite3"
+
+          git -C "$workspace" init -q
+          git -C "$workspace" config user.name "Synthetic Pilot"
+          git -C "$workspace" config user.email "pilot@example.invalid"
+          git -C "$workspace" add AGENTS.md TASK.md runtime-state.json
+          git -C "$workspace" commit -qm "synthetic initial state"
+
+          set +e
+          (cd "$workspace" && codex exec --no-subagents --strict-config --json -s workspace-write < first-prompt.txt) >"$runtime/first.jsonl" 2>"$runtime/first.stderr"
+          first_exit=$?
+          set -e
+          printf '%s\n' "$first_exit" >"$runtime/first.exit"
+          test "$first_exit" -eq 0
+          node -e 'for (const f of ["coordination-report.json","model-decision.json"]) JSON.parse(require("fs").readFileSync(process.argv[1]+"/"+f,"utf8"))' "$workspace"
+
+          git -C "$workspace" add coordination-report.json model-decision.json
+          git -C "$workspace" commit -qm "leading agent checkpoint"
+          checkpoint_sha="$(git -C "$workspace" rev-parse HEAD)"
+          printf '%s\n' '{"ci":"failed","failedChecks":1,"failure":"synthetic timeout","writerLock":null}' >"$workspace/runtime-update.json"
+
+          thread_id="$(jq -r 'select(.type=="thread.started") | .thread_id' "$runtime/first.jsonl" | head -n 1)"
+          test -n "$thread_id"
+          test "$(jq -r '.selectedTier' "$workspace/model-decision.json")" = "FREE"
+          test "$(jq -r '.requiresOpenAI' "$workspace/model-decision.json")" = "false"
+
+          set +e
+          (cd "$workspace" && codex exec resume -m auto:i5d_quality --strict-config --json "$thread_id" < resume-prompt.txt) >"$runtime/resume.jsonl" 2>"$runtime/resume.stderr"
+          resume_exit=$?
+          set -e
+          printf '%s\n' "$resume_exit" >"$runtime/resume.exit"
+          test "$resume_exit" -eq 0
+          node -e 'for (const f of ["coordination-report.json","handoff.json"]) JSON.parse(require("fs").readFileSync(process.argv[1]+"/"+f,"utf8"))' "$workspace"
+
+          export EXPECTED_CHECKPOINT_SHA="$checkpoint_sha"
+          node evaluation/pilot/collect-codex-self-result.mjs \
+            "$FREEAPI_DB_PATH" "$workspace" \
+            "$runtime/first.jsonl" "$runtime/resume.jsonl" \
+            "$runtime/first.exit" "$runtime/resume.exit" \
+            "$GITHUB_WORKSPACE/results/codex-self-model-result.json" \
+            "$GITHUB_WORKSPACE/freellmapi/node_modules/better-sqlite3"
+
+          kill "$server_pid" 2>/dev/null || true
+          wait "$server_pid" 2>/dev/null || true
+          trap - EXIT
+
+      - name: Publish filtered synthetic result
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: codex-self-model-result
+          path: results/codex-self-model-result.json
+          if-no-files-found: error
+          retention-days: 1

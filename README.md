@@ -11,3 +11,8 @@ One-off, public and synthetic evaluation for `I5D-MULTI-MODEL-COST-OPTIMIZATION-
 
 The workflow produces a JSON artifact and terminates the runtime at job end.
 
+`codex-self-model.yml` is a separate one-off proof that the leading Codex CLI
+process itself can use the curated Nemotron Ultra route through FreeLLMAPI,
+make its own free-vs-OpenAI decision, and resume the same session at a Git
+checkpoint. It uses no OpenAI credential and uploads only a filtered result.
+
