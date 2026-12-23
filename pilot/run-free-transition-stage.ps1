@@ -30,7 +30,7 @@ if ([IO.Path]::GetExtension($codexSource) -ieq '.ps1') {
 }
 $arguments = $prefix + @(
   'exec','--no-subagents','--strict-config','--json','-s','workspace-write',
-  '-C',$Worktree,'--output-schema',$ResultSchema,'-o',$lastMessage,
+  '-C',$Worktree,'-o',$lastMessage,
   '-m','auto:i5d_quality','-'
 )
 $info = [Diagnostics.ProcessStartInfo]::new()
@@ -58,7 +58,11 @@ if ($process.ExitCode -ne 0) {
   if ($boundedError.Length -gt 1200) { $boundedError = $boundedError.Substring($boundedError.Length - 1200) }
   throw "FREE Codex failed with exit code $($process.ExitCode): $boundedError"
 }
-$result = Get-Content -LiteralPath $lastMessage -Raw -Encoding UTF8 | ConvertFrom-Json
+$resultJson = Get-Content -LiteralPath $lastMessage -Raw -Encoding UTF8
+if (-not ($resultJson | Test-Json -SchemaFile $ResultSchema -ErrorAction Stop)) {
+  throw 'FREE result violates the local result schema'
+}
+$result = $resultJson | ConvertFrom-Json
 if ($result.task_id -ne $contract.task_id -or $result.disposition -ne 'OPENAI_REQUIRED') {
   throw 'FREE Codex did not choose the required provider transition'
 }
