@@ -54,6 +54,7 @@ $events = $stdoutTask.GetAwaiter().GetResult()
 $stderrText = $stderrTask.GetAwaiter().GetResult()
 if ($process.ExitCode -ne 0) {
   $boundedError = ($stderrText -replace '(?i)Bearer\s+\S+', 'Bearer [redacted]').Trim()
+  if (-not $boundedError) { $boundedError = ($events -replace '(?i)Bearer\s+\S+', 'Bearer [redacted]').Trim() }
   if ($boundedError.Length -gt 1200) { $boundedError = $boundedError.Substring($boundedError.Length - 1200) }
   throw "FREE Codex failed with exit code $($process.ExitCode): $boundedError"
 }
