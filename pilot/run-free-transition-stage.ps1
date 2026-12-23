@@ -13,11 +13,15 @@ $promptPath = Join-Path $Worktree 'transition-prompt.md'
 $contract = Get-Content -LiteralPath $contractPath -Raw -Encoding UTF8 | ConvertFrom-Json
 $head = (git -C $Worktree rev-parse HEAD).Trim()
 $prompt = Get-Content -LiteralPath $promptPath -Raw -Encoding UTF8
+$decisionPath = Join-Path $Worktree ([string]$contract.codex_model_policy.decision_path)
+if (Test-Path -LiteralPath $decisionPath) { throw 'FREE decision file already exists' }
 $fullPrompt = @"
 You are the leading Codex agent for TASK_ID $($contract.task_id).
-This is a public synthetic model-transition proof. Do not modify files.
+This is a public synthetic model-transition proof.
 $prompt
-Return only the structured result required by $ResultSchema.
+Write only the structured result required by $ResultSchema to exactly:
+$($contract.codex_model_policy.decision_path)
+Do not modify any other uncommitted path. The launcher validates and removes the decision file.
 checkpoint_commit must equal $head.
 "@
 $lastMessage = Join-Path $env:RUNNER_TEMP 'free-transition-result.json'
@@ -49,16 +53,27 @@ $stdoutTask = $process.StandardOutput.ReadToEndAsync()
 $stderrTask = $process.StandardError.ReadToEndAsync()
 $process.StandardInput.Write($fullPrompt)
 $process.StandardInput.Close()
-$process.WaitForExit()
+$finished = $process.WaitForExit(([int]$contract.codex_model_policy.free_turn_timeout_seconds) * 1000)
+if (-not $finished) {
+  $process.Kill($true)
+  $process.WaitForExit()
+}
 $events = $stdoutTask.GetAwaiter().GetResult()
 $stderrText = $stderrTask.GetAwaiter().GetResult()
+if (-not $finished) { throw 'FREE Codex exceeded the 300 second turn limit' }
 if ($process.ExitCode -ne 0) {
   $boundedError = ($stderrText -replace '(?i)Bearer\s+\S+', 'Bearer [redacted]').Trim()
   if (-not $boundedError) { $boundedError = ($events -replace '(?i)Bearer\s+\S+', 'Bearer [redacted]').Trim() }
   if ($boundedError.Length -gt 1200) { $boundedError = $boundedError.Substring($boundedError.Length - 1200) }
   throw "FREE Codex failed with exit code $($process.ExitCode): $boundedError"
 }
-$resultJson = Get-Content -LiteralPath $lastMessage -Raw -Encoding UTF8
+if (-not (Test-Path -LiteralPath $decisionPath -PathType Leaf)) {
+  throw 'FREE Codex produced no decision file'
+}
+$changed = @(git -C $Worktree status --porcelain=v1)
+$unexpected = @($changed | Where-Object { $_.Length -lt 4 -or $_.Substring(3).Replace('\','/') -ne '.i5d-leading-agent-model-decision.json' })
+if ($unexpected.Count -gt 0) { throw "FREE Codex changed paths outside the decision file: $($unexpected -join ', ')" }
+$resultJson = Get-Content -LiteralPath $decisionPath -Raw -Encoding UTF8
 try {
   $schemaValid = $resultJson | Test-Json -SchemaFile $ResultSchema -ErrorAction Stop
 } catch {
@@ -74,8 +89,9 @@ if ($result.task_id -ne $contract.task_id -or $result.disposition -ne 'OPENAI_RE
   throw 'FREE Codex did not choose the required provider transition'
 }
 if ($result.checkpoint_commit -ne $head) { throw 'FREE result checkpoint mismatch' }
+Remove-Item -LiteralPath $decisionPath -Force
 $changed = @(git -C $Worktree status --porcelain=v1)
-if ($changed.Count -gt 0) { throw 'FREE transition requires a clean worktree' }
+if ($changed.Count -gt 0) { throw 'FREE transition did not return to a clean worktree' }
 $threadId = $null
 $inputTokens = 0L
 $cachedInputTokens = 0L
@@ -134,5 +150,5 @@ $evidence = [ordered]@{
 }
 $handoff | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $HandoffPath -Encoding UTF8
 $evidence | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $EvidencePath -Encoding UTF8
-Remove-Item -LiteralPath $lastMessage -Force
+if (Test-Path -LiteralPath $lastMessage) { Remove-Item -LiteralPath $lastMessage -Force }
 $evidence | ConvertTo-Json -Depth 10

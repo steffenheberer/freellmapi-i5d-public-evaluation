@@ -35,7 +35,7 @@ $contract = [ordered]@{
   branch = 'task/model-transition-proof'
   worktree = $Worktree
   writer = 'claude'
-  write_claims = @('transition-prompt.md','transition-task-contract.json')
+  write_claims = @('transition-prompt.md','transition-task-contract.json','.i5d-leading-agent-model-decision.json')
   protected_paths = @('.git/','src/','web/')
   required_tests = @('git status --short')
   release_gate = 'none'
@@ -53,6 +53,8 @@ $contract = [ordered]@{
     openai_provider = 'openai'
     openai_profile = 'default'
     max_free_to_openai_transitions = 1
+    decision_path = '.i5d-leading-agent-model-decision.json'
+    free_turn_timeout_seconds = 300
   }
   current_status = 'READY'
   next_action = 'select own working model'
