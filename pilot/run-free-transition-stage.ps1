@@ -51,8 +51,12 @@ $process.StandardInput.Write($fullPrompt)
 $process.StandardInput.Close()
 $process.WaitForExit()
 $events = $stdoutTask.GetAwaiter().GetResult()
-$null = $stderrTask.GetAwaiter().GetResult()
-if ($process.ExitCode -ne 0) { throw "FREE Codex failed with exit code $($process.ExitCode)" }
+$stderrText = $stderrTask.GetAwaiter().GetResult()
+if ($process.ExitCode -ne 0) {
+  $boundedError = ($stderrText -replace '(?i)Bearer\s+\S+', 'Bearer [redacted]').Trim()
+  if ($boundedError.Length -gt 1200) { $boundedError = $boundedError.Substring($boundedError.Length - 1200) }
+  throw "FREE Codex failed with exit code $($process.ExitCode): $boundedError"
+}
 $result = Get-Content -LiteralPath $lastMessage -Raw -Encoding UTF8 | ConvertFrom-Json
 if ($result.task_id -ne $contract.task_id -or $result.disposition -ne 'OPENAI_REQUIRED') {
   throw 'FREE Codex did not choose the required provider transition'
