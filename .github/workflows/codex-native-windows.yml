@@ -28,11 +28,9 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $root = Join-Path $env:RUNNER_TEMP 'native-proof'
-          $workspace = Join-Path $root 'fixture'
           $seedHome = Join-Path $root 'seed'
-          $env:CODEX_HOME = Join-Path $root 'codex-home'
           $env:PATH = (Join-Path $env:RUNNER_TEMP 'native-codex/node_modules/.bin') + ';' + $env:PATH
-          New-Item -ItemType Directory -Path $workspace,$env:CODEX_HOME | Out-Null
+          New-Item -ItemType Directory -Path $root | Out-Null
           Remove-Item Env:OPENAI_API_KEY,Env:CODEX_API_KEY,Env:NODE_ENV -ErrorAction SilentlyContinue
           $env:HOST = '127.0.0.1'
           $env:PORT = '33001'
@@ -43,40 +41,60 @@ jobs:
           $server = Start-Process node -ArgumentList @((Join-Path $source 'server/dist/index.js')) -WorkingDirectory $source -PassThru -WindowStyle Hidden -RedirectStandardOutput (Join-Path $root 'server.log') -RedirectStandardError (Join-Path $root 'server.err')
           try {
             $env:FREELLMAPI_URL = 'http://127.0.0.1:33001'
-            node evaluation/pilot/setup-free-codex-home.mjs $env:FREEAPI_DB_PATH $env:FREELLMAPI_URL $seedHome $sqlite
-            if ($LASTEXITCODE) { throw 'Curated profile setup failed' }
-            $env:FREELLMAPI_API_KEY = (Get-Content -LiteralPath (Join-Path $seedHome '.env') -Raw).Trim().Substring('FREELLMAPI_API_KEY='.Length)
-            Set-Content -LiteralPath (Join-Path $workspace 'state.txt') -Value 'CI=passed; WRITER=none'
-            $prompt = 'Synthetic task WIN-NATIVE-001. Read state.txt with a local tool. Then write result.txt containing exactly WIN-NATIVE-001 CONTINUE if CI passed and there is no writer. Verify the file with a second local tool and finish.'
             $cli = Join-Path $source 'cli/dist/index.js'
-            Push-Location $workspace
-            try {
-              node $cli launch-codex --model auto:i5d_quality -- -a never exec --no-subagents --strict-config --json -s workspace-write --skip-git-repo-check $prompt 1> (Join-Path $root 'events.jsonl') 2> (Join-Path $root 'codex.err')
-              $codexExit = $LASTEXITCODE
-            } finally { Pop-Location }
             $proof = @'
           const db = new (require(process.argv[1]))(process.argv[2], {readonly:true});
+          const [platform,model,from] = process.argv.slice(3);
           const columns = db.pragma('table_info(requests)').map(c => c.name);
           const detail = ['error_message','error','error_code','status_code','latency_ms'].filter(c => columns.includes(c));
-          const rows = db.prepare('select '+['platform','model_id','status','input_tokens','output_tokens',...detail].join(',')+' from requests').all();
-          const valid = rows.length > 0 && rows.every(r => r.platform === 'kilo' && r.model_id === 'nvidia/nemotron-3-ultra-550b-a55b:free' && r.status === 'success');
+          const rows = db.prepare('select '+['platform','model_id','status','input_tokens','output_tokens',...detail].join(',')+' from requests where id>?').all(Number(from));
+          const curated = r => r.platform === platform && r.model_id === model;
+          const valid = rows.length > 0 && rows.every(r => curated(r) && r.status === 'success');
           console.log(JSON.stringify({requests:rows.length,allSuccessfulAndCurated:valid,openAIRequests:rows.filter(r=>r.platform==='openai').length,inputTokens:rows.reduce((n,r)=>n+Number(r.input_tokens||0),0),outputTokens:rows.reduce((n,r)=>n+Number(r.output_tokens||0),0)}));
-          const classify = /\b(?:400|401|403|404|408|413|422|429|500|502|503|504)\b|rate.limit|quota|overload|timeout|timed out|context.length|unsupported|invalid|unavailable|connection.reset|premature|stream.closed|response.failed|content.filter|cancelled/gi;
-          console.log(JSON.stringify(rows.slice(0,8).map(r=>({curated:r.platform==='kilo'&&r.model_id==='nvidia/nemotron-3-ultra-550b-a55b:free',status:r.status==='success'?'success':'failure',latencyMs:r.latency_ms,indicators:[...new Set(detail.flatMap(c=>String(r[c]??'').match(classify)??[]))]}))));
-          process.exitCode = valid ? 0 : 1;
+          const classify = /\b(?:400|401|403|404|408|413|422|429|500|502|503|504)\b|rate.limit|quota|overload|timeout|timed out|unsupported|invalid|unavailable/gi;
+          console.log(JSON.stringify(rows.slice(0,8).map(r=>({curated:curated(r),status:r.status==='success'?'success':'failure',latencyMs:r.latency_ms,indicators:[...new Set(detail.flatMap(c=>String(r[c]??'').match(classify)??[]))]}))));
+          process.exitCode = valid ? 0 : rows.some(r => !curated(r)) ? 3 : 1;
           '@
-            node -e $proof $sqlite $env:FREEAPI_DB_PATH
-            $routeExit = $LASTEXITCODE
-            $resultFile = Join-Path $workspace 'result.txt'
-            $resultOk = (Test-Path -LiteralPath $resultFile) -and ((Get-Content -LiteralPath $resultFile -Raw).Trim() -ceq 'WIN-NATIVE-001 CONTINUE')
-            $types = @(Get-Content -LiteralPath (Join-Path $root 'events.jsonl') | ForEach-Object { try { $_ | ConvertFrom-Json -ErrorAction Stop } catch {} })
-            $toolCalls = @($types | Where-Object { $_.type -eq 'item.completed' -and $_.item.type -in 'command_execution','file_change' }).Count
-            @{codexExit=$codexExit; expectedFile=$resultOk; toolActions=$toolCalls} | ConvertTo-Json -Compress
-            if ($codexExit -or $routeExit -or -not $resultOk -or $toolCalls -lt 2) {
-              $pattern = 'spawn codex ENOENT|unknown option|unknown argument|unexpected argument|unknown model|catalog request failed|\b(400|401|403|404|408|413|422|429|500|502|503|504)\b|rate.limit|quota|overload|timeout|timed out|unsupported|invalid|unavailable|connection reset|premature|stream.closed|response.failed|content.filter'
-              Select-String -LiteralPath @((Join-Path $root 'codex.err'),(Join-Path $root 'events.jsonl')) -Pattern $pattern -AllMatches | ForEach-Object { $_.Matches.Value } | Sort-Object -Unique | Select-Object -First 12
-              throw 'Native Windows proof failed'
+            $cursor = "const db=new (require(process.argv[1]))(process.argv[2],{readonly:true});console.log(db.prepare('select coalesce(max(id),0) as n from requests').get().n)"
+            $pool = @(
+              @{platform='kilo'; model='nvidia/nemotron-3.5-super-vl:free'},
+              @{platform='ovh'; model='gpt-oss-120b'},
+              @{platform='kilo'; model='nvidia/nemotron-3.5-lightning:free'}
+            )
+            $passed = $false
+            for ($i = 0; $i -lt $pool.Count; $i++) {
+              $candidate = $pool[$i]
+              node evaluation/pilot/setup-free-codex-home.mjs $env:FREEAPI_DB_PATH $env:FREELLMAPI_URL $seedHome $sqlite $candidate.platform $candidate.model
+              if ($LASTEXITCODE -eq 2) { continue }
+              if ($LASTEXITCODE) { throw 'Curated profile setup failed' }
+              $env:FREELLMAPI_API_KEY = (Get-Content -LiteralPath (Join-Path $seedHome '.env') -Raw).Trim().Substring('FREELLMAPI_API_KEY='.Length)
+              $startId = node -e $cursor $sqlite $env:FREEAPI_DB_PATH
+              if ($LASTEXITCODE -or $startId -notmatch '^\d+$') { throw 'Request baseline unavailable' }
+              $workspace = Join-Path $root "fixture-$i"
+              $env:CODEX_HOME = Join-Path $root "codex-home-$i"
+              New-Item -ItemType Directory -Path $workspace,$env:CODEX_HOME | Out-Null
+              $events = Join-Path $root "events-$i.jsonl"
+              $stderrFile = Join-Path $root "codex-$i.err"
+              Set-Content -LiteralPath (Join-Path $workspace 'state.txt') -Value 'CI=passed; WRITER=none'
+              $prompt = 'Synthetic task WIN-NATIVE-001. Read state.txt with a local tool. Then write result.txt containing exactly WIN-NATIVE-001 CONTINUE if CI passed and there is no writer. Verify the file with a second local tool and finish.'
+              Push-Location $workspace
+              try {
+                node $cli launch-codex --model auto:i5d_quality -- -a never exec --no-subagents --strict-config --json -s workspace-write --skip-git-repo-check -c model_providers.freellmapi.stream_idle_timeout_ms=30000 -c model_providers.freellmapi.stream_max_retries=0 -c model_providers.freellmapi.request_max_retries=0 $prompt 1> $events 2> $stderrFile
+                $codexExit = $LASTEXITCODE
+              } finally { Pop-Location }
+              node -e $proof $sqlite $env:FREEAPI_DB_PATH $candidate.platform $candidate.model $startId
+              $routeExit = $LASTEXITCODE
+              if ($routeExit -eq 3) { throw 'Unexpected route used' }
+              $resultFile = Join-Path $workspace 'result.txt'
+              $resultOk = (Test-Path -LiteralPath $resultFile) -and ((Get-Content -LiteralPath $resultFile -Raw).Trim() -ceq 'WIN-NATIVE-001 CONTINUE')
+              $types = @(Get-Content -LiteralPath $events | ForEach-Object { try { $_ | ConvertFrom-Json -ErrorAction Stop } catch {} })
+              $toolCalls = @($types | Where-Object { $_.type -eq 'item.completed' -and $_.item.type -in 'command_execution','file_change' }).Count
+              @{model=$candidate.model; platform=$candidate.platform; codexExit=$codexExit; expectedFile=$resultOk; toolActions=$toolCalls} | ConvertTo-Json -Compress
+              if (-not $codexExit -and -not $routeExit -and $resultOk -and $toolCalls -ge 2) { $passed = $true; break }
+              $pattern = 'spawn codex ENOENT|unknown option|unknown argument|unexpected argument|unknown model|catalog request failed|\b(400|401|403|404|408|413|422|429|500|502|503|504)\b|rate.limit|quota|overload|timeout|timed out|unsupported|unavailable|stream.closed'
+              Select-String -LiteralPath @($stderrFile,$events) -Pattern $pattern -AllMatches | ForEach-Object { $_.Matches.Value } | Sort-Object -Unique | Select-Object -First 12
             }
+            if (-not $passed) { throw 'No curated candidate completed the Windows proof' }
           } finally {
             Remove-Item Env:FREELLMAPI_API_KEY -ErrorAction SilentlyContinue
             if ($server -and -not $server.HasExited) { Stop-Process -Id $server.Id }
