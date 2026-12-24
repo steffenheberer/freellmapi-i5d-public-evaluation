@@ -5,6 +5,9 @@ on:
       focused_lightning:
         type: boolean
         default: false
+      public_documentation:
+        type: boolean
+        default: false
 permissions: {}
 jobs:
   native:
@@ -31,6 +34,7 @@ jobs:
         timeout-minutes: ${{ inputs.focused_lightning && 2 || 6 }}
         env:
           FOCUSED_LIGHTNING: ${{ inputs.focused_lightning }}
+          PUBLIC_DOCUMENTATION: ${{ inputs.public_documentation }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -69,6 +73,8 @@ jobs:
               @{platform='kilo'; model='nvidia/nemotron-3.5-lightning:free'}
             )
             $focused = $env:FOCUSED_LIGHTNING -eq 'true'
+            $publicWork = $env:PUBLIC_DOCUMENTATION -eq 'true'
+            if ($publicWork) { [array]::Reverse($pool) }
             if ($focused) { $pool = @($pool | Where-Object { $_.model -like '*lightning*' }) }
             $passed = $false
             for ($i = 0; $i -lt $pool.Count; $i++) {
@@ -86,6 +92,12 @@ jobs:
               $stderrFile = Join-Path $root "codex-$i.err"
               Set-Content -LiteralPath (Join-Path $workspace 'state.txt') -Value 'CI=passed; WRITER=none'
               $prompt = 'Synthetic task WIN-NATIVE-001. Read state.txt with a local tool. Then write result.txt containing exactly WIN-NATIVE-001 CONTINUE if CI passed and there is no writer. Verify the file with a second local tool and finish.'
+              $mode = 'workspace-write'
+              $lastMessage = Join-Path $root "last-$i.md"
+              if ($publicWork) {
+                $mode = 'read-only'
+                $prompt = 'Task DF-FREELLMAPI-001-WINDOWS-README. Draft the missing English Windows status section for the public FreeLLMAPI evaluation README, at most 85 words. Use only these public findings: the official Windows launch-codex reached the gateway; public pool run 51500462670: Kilo Nemotron Super VL had no logged inference, OVH GPT-OSS 120B completed one tool action before HTTP 429, and Kilo Nemotron Lightning made requests but produced no result file. Focused run 51501745478 also produced no file. Both runs reported zero OpenAI requests. Use no tools. Select your next tier: first line COMPLETE then the section if capable, or TRY_OTHER_FREE if another free model is warranted, or OPENAI_REQUIRED if you need stronger reasoning. Make no claims of a successful tool workflow or savings.'
+              }
               if ($focused) {
                 git -C $workspace init -q
                 if ($LASTEXITCODE) { throw 'Synthetic Git initialization failed' }
@@ -93,12 +105,24 @@ jobs:
               }
               Push-Location $workspace
               try {
-                node $cli launch-codex --model auto:i5d_quality -- -a never exec --no-subagents --strict-config --json -s workspace-write --skip-git-repo-check -c model_providers.freellmapi.stream_idle_timeout_ms=30000 -c model_providers.freellmapi.stream_max_retries=0 -c model_providers.freellmapi.request_max_retries=0 $prompt 1> $events 2> $stderrFile
+                node $cli launch-codex --model auto:i5d_quality -- -a never exec --no-subagents --strict-config --json -s $mode --skip-git-repo-check -o $lastMessage -c model_providers.freellmapi.stream_idle_timeout_ms=30000 -c model_providers.freellmapi.stream_max_retries=0 -c model_providers.freellmapi.request_max_retries=0 $prompt 1> $events 2> $stderrFile
                 $codexExit = $LASTEXITCODE
               } finally { Pop-Location }
               node -e $proof $sqlite $env:FREEAPI_DB_PATH $candidate.platform $candidate.model $startId
               $routeExit = $LASTEXITCODE
               if ($routeExit -eq 3) { throw 'Unexpected route used' }
+              if ($publicWork -and -not $codexExit -and -not $routeExit -and (Test-Path -LiteralPath $lastMessage)) {
+                $draft = @(Get-Content -LiteralPath $lastMessage)
+                $decision = [string]($draft | Select-Object -First 1)
+                if ($decision -ceq 'OPENAI_REQUIRED') { throw 'Free agent requested OpenAI continuation for the same public documentation task' }
+                if ($decision -ceq 'COMPLETE' -and $draft.Count -ge 2 -and ($draft -join ' ').Length -le 900) {
+                  New-Item -ItemType Directory -Force -Path results | Out-Null
+                  $draft | Select-Object -Skip 1 | Set-Content -LiteralPath results/windows-readme-draft.md -Encoding UTF8
+                  @{task='DF-FREELLMAPI-001-WINDOWS-README'; model=$candidate.model; platform=$candidate.platform; decision='COMPLETE'} | ConvertTo-Json -Compress
+                  $passed = $true
+                  break
+                }
+              }
               $resultFile = Join-Path $workspace 'result.txt'
               $resultOk = (Test-Path -LiteralPath $resultFile) -and ((Get-Content -LiteralPath $resultFile -Raw).Trim() -ceq 'WIN-NATIVE-001 CONTINUE')
               $types = @(Get-Content -LiteralPath $events | ForEach-Object { try { $_ | ConvertFrom-Json -ErrorAction Stop } catch {} })
@@ -118,3 +142,11 @@ jobs:
             Remove-Item Env:FREELLMAPI_API_KEY -ErrorAction SilentlyContinue
             if ($server -and -not $server.HasExited) { Stop-Process -Id $server.Id }
           }
+      - name: Publish public documentation draft
+        if: ${{ inputs.public_documentation && success() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-readme-draft
+          path: results/windows-readme-draft.md
+          if-no-files-found: error
+          retention-days: 1
