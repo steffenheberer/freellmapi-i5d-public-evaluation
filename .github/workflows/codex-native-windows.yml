@@ -56,9 +56,13 @@ jobs:
             } finally { Pop-Location }
             $proof = @'
           const db = new (require(process.argv[1]))(process.argv[2], {readonly:true});
-          const rows = db.prepare('select platform,model_id,status,input_tokens,output_tokens from requests').all();
+          const columns = db.pragma('table_info(requests)').map(c => c.name);
+          const detail = ['error_message','error','error_code','status_code','latency_ms'].filter(c => columns.includes(c));
+          const rows = db.prepare('select '+['platform','model_id','status','input_tokens','output_tokens',...detail].join(',')+' from requests').all();
           const valid = rows.length > 0 && rows.every(r => r.platform === 'kilo' && r.model_id === 'nvidia/nemotron-3-ultra-550b-a55b:free' && r.status === 'success');
           console.log(JSON.stringify({requests:rows.length,allSuccessfulAndCurated:valid,openAIRequests:rows.filter(r=>r.platform==='openai').length,inputTokens:rows.reduce((n,r)=>n+Number(r.input_tokens||0),0),outputTokens:rows.reduce((n,r)=>n+Number(r.output_tokens||0),0)}));
+          const classify = /\b(?:400|401|403|404|408|413|422|429|500|502|503|504)\b|rate.limit|quota|overload|timeout|timed out|context.length|unsupported|invalid|unavailable|connection.reset|premature|stream.closed|response.failed|content.filter|cancelled/gi;
+          console.log(JSON.stringify(rows.slice(0,8).map(r=>({curated:r.platform==='kilo'&&r.model_id==='nvidia/nemotron-3-ultra-550b-a55b:free',status:r.status==='success'?'success':'failure',latencyMs:r.latency_ms,indicators:[...new Set(detail.flatMap(c=>String(r[c]??'').match(classify)??[]))]}))));
           process.exitCode = valid ? 0 : 1;
           '@
             node -e $proof $sqlite $env:FREEAPI_DB_PATH
@@ -69,8 +73,8 @@ jobs:
             $toolCalls = @($types | Where-Object { $_.type -eq 'item.completed' -and $_.item.type -in 'command_execution','file_change' }).Count
             @{codexExit=$codexExit; expectedFile=$resultOk; toolActions=$toolCalls} | ConvertTo-Json -Compress
             if ($codexExit -or $routeExit -or -not $resultOk -or $toolCalls -lt 2) {
-              $pattern = 'spawn codex ENOENT|unknown option|unknown argument|unexpected argument|Unknown model|Catalog request failed|HTTP [45][0-9][0-9]|unknown field'
-              Select-String -LiteralPath (Join-Path $root 'codex.err') -Pattern $pattern -AllMatches | Select-Object -First 4 | ForEach-Object { $_.Matches.Value }
+              $pattern = 'spawn codex ENOENT|unknown option|unknown argument|unexpected argument|unknown model|catalog request failed|\b(400|401|403|404|408|413|422|429|500|502|503|504)\b|rate.limit|quota|overload|timeout|timed out|unsupported|invalid|unavailable|connection reset|premature|stream.closed|response.failed|content.filter'
+              Select-String -LiteralPath @((Join-Path $root 'codex.err'),(Join-Path $root 'events.jsonl')) -Pattern $pattern -AllMatches | ForEach-Object { $_.Matches.Value } | Sort-Object -Unique | Select-Object -First 12
               throw 'Native Windows proof failed'
             }
           } finally {
