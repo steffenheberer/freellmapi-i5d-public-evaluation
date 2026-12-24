@@ -1,5 +1,10 @@
 name: one-off-native-freellmapi-windows
-on: workflow_dispatch
+on:
+  workflow_dispatch:
+    inputs:
+      focused_lightning:
+        type: boolean
+        default: false
 permissions: {}
 jobs:
   native:
@@ -23,7 +28,9 @@ jobs:
           npm run build --prefix freellmapi/cli
           npm install --prefix (Join-Path $env:RUNNER_TEMP 'native-codex') "@openai/codex@$env:CODEX_VERSION"
       - name: Run official launch-codex with the curated free profile
-        timeout-minutes: 6
+        timeout-minutes: ${{ inputs.focused_lightning && 2 || 6 }}
+        env:
+          FOCUSED_LIGHTNING: ${{ inputs.focused_lightning }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -61,6 +68,8 @@ jobs:
               @{platform='ovh'; model='gpt-oss-120b'},
               @{platform='kilo'; model='nvidia/nemotron-3.5-lightning:free'}
             )
+            $focused = $env:FOCUSED_LIGHTNING -eq 'true'
+            if ($focused) { $pool = @($pool | Where-Object { $_.model -like '*lightning*' }) }
             $passed = $false
             for ($i = 0; $i -lt $pool.Count; $i++) {
               $candidate = $pool[$i]
@@ -77,6 +86,11 @@ jobs:
               $stderrFile = Join-Path $root "codex-$i.err"
               Set-Content -LiteralPath (Join-Path $workspace 'state.txt') -Value 'CI=passed; WRITER=none'
               $prompt = 'Synthetic task WIN-NATIVE-001. Read state.txt with a local tool. Then write result.txt containing exactly WIN-NATIVE-001 CONTINUE if CI passed and there is no writer. Verify the file with a second local tool and finish.'
+              if ($focused) {
+                git -C $workspace init -q
+                if ($LASTEXITCODE) { throw 'Synthetic Git initialization failed' }
+                $prompt += ' You are in the fixture directory. Use PowerShell Get-Content -LiteralPath state.txt to read. Use apply_patch to add the one-line file, then use Get-Content -LiteralPath result.txt to verify. Use each action at most once. If a tool fails, report the failure and stop. Finish immediately after successful verification.'
+              }
               Push-Location $workspace
               try {
                 node $cli launch-codex --model auto:i5d_quality -- -a never exec --no-subagents --strict-config --json -s workspace-write --skip-git-repo-check -c model_providers.freellmapi.stream_idle_timeout_ms=30000 -c model_providers.freellmapi.stream_max_retries=0 -c model_providers.freellmapi.request_max_retries=0 $prompt 1> $events 2> $stderrFile
@@ -89,6 +103,11 @@ jobs:
               $resultOk = (Test-Path -LiteralPath $resultFile) -and ((Get-Content -LiteralPath $resultFile -Raw).Trim() -ceq 'WIN-NATIVE-001 CONTINUE')
               $types = @(Get-Content -LiteralPath $events | ForEach-Object { try { $_ | ConvertFrom-Json -ErrorAction Stop } catch {} })
               $toolCalls = @($types | Where-Object { $_.type -eq 'item.completed' -and $_.item.type -in 'command_execution','file_change' }).Count
+              if ($focused) {
+                @($types | Where-Object { $_.type -eq 'item.completed' -and $_.item.type -in 'command_execution','file_change' } | Select-Object -First 6 | ForEach-Object {
+                  @{type=$_.item.type; status=$_.item.status; exitCode=$_.item.exit_code}
+                }) | ConvertTo-Json -Compress
+              }
               @{model=$candidate.model; platform=$candidate.platform; codexExit=$codexExit; expectedFile=$resultOk; toolActions=$toolCalls} | ConvertTo-Json -Compress
               if (-not $codexExit -and -not $routeExit -and $resultOk -and $toolCalls -ge 2) { $passed = $true; break }
               $pattern = 'spawn codex ENOENT|unknown option|unknown argument|unexpected argument|unknown model|catalog request failed|\b(400|401|403|404|408|413|422|429|500|502|503|504)\b|rate.limit|quota|overload|timeout|timed out|unsupported|unavailable|stream.closed'
